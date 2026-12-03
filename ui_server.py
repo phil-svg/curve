@@ -333,6 +333,12 @@ def _yb_series(days: int, points: int) -> dict:
     # the driver's Merkl reward wrapper: a claim burns the wrapper it pays
     SUP0 = len(calls)
     calls += [(YB_PID_WRAPPER, "totalSupply()", None)]
+    # PID reward rate: the controller's live inputs (raw_signals: pressure,
+    # half_tvl, market rate) and the sink pool's two coin balances
+    RATE0 = len(calls)
+    calls += [(PID_DRIVER, "raw_signals()", None),
+              (YB_CRVUSD, "balanceOf(address)", int(YB_SINK_POOL, 16)),
+              (YB_PYUSD, "balanceOf(address)", int(YB_SINK_POOL, 16))]
 
     # one multicall per sampled block; 8 in flight (own Rpc per thread —
     # Rpc reorders its endpoint list on failure) cuts a cold 120-point
@@ -369,6 +375,7 @@ def _yb_series(days: int, points: int) -> dict:
     cap_max = {p["label"]: [] for p in pools}     # cap = max_debt / 2
     pid_crv, pid_usd = [], []                     # driver reserve
     pid_pts = []          # (block, ts, crvUSD/USD, reserve, wrapper supply)
+    rate_pts = []         # (block, ts, raw_signals, crvUSD bal, pyUSD bal)
     net_p = {lb: [] for lb in plabels}            # net pressure, crvUSD
     tvl = {p["label"]: None for p in pools}   # crvUSD-eq at the last sample
     times = []
@@ -434,6 +441,8 @@ def _yb_series(days: int, points: int) -> dict:
         pid_usd.append(round(rv / 1e18 * usd_per_crvusd)
                        if rv is not None else None)
         pid_pts.append((b, ts, usd_per_crvusd, rv, _num(res[SUP0])))
+        rate_pts.append((b, ts, res[RATE0], _num(res[RATE0 + 1]),
+                         _num(res[RATE0 + 2])))
         for k, lb in enumerate(plabels):
             x = res[PID0 + 1 + k]                # (int256 net, uint256 half_tvl)
             if x and len(x) >= 130:
@@ -451,6 +460,7 @@ def _yb_series(days: int, points: int) -> dict:
             "pps": pps, "staked": staked,
             "cap_used": cap_used, "cap_dep": cap_dep, "cap_max": cap_max,
             "pid_crvusd": pid_crv, "pid_usd": pid_usd, "net_pressure": net_p,
+            "pid_rate": _yb_pid_rate(rate_pts),
             "pid": _yb_pid_series(rpc, pid_pts, [
                 (MULTICALL3, "getCurrentBlockTimestamp()", None),
                 (CRVUSD_AGG, "price()", None),
@@ -648,6 +658,116 @@ def _yb_emitted(d: int, s, n):
     def ov(a, b, pf):
         return max(0, min(b, pf) - a)
     return (r_s * ov(d, lu, pf_s) + r_n * ov(lu, end, pf_n)) / 1e18
+
+
+YB_CRVUSD = "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+YB_PYUSD = "0x6c3ea9036406852006290770BEdFcAbA0e23A0e8"
+YB_PID_OPP = "15756149298305157490"      # Merkl opportunity: the sink pool's LPs
+_YB_MERKL_NOW = {"at": 0.0, "v": None}
+
+
+def _yb_merkl_now():
+    """Merkl's live APR (fraction) and TVL ($) of the sink pool's campaign,
+    cached 10 min; the last good reading when Merkl does not answer."""
+    c = _YB_MERKL_NOW
+    if c["v"] and time.time() - c["at"] < 600:
+        return c["v"]
+    try:
+        o = _merkl_get(f"/v4/opportunities/{YB_PID_OPP}")
+        if o.get("apr") is not None and o.get("tvl"):
+            c["v"] = {"apr": float(o["apr"]) / 100, "tvl": float(o["tvl"])}
+            c["at"] = time.time()
+    except Exception as e:
+        print(f"[ui] merkl now: {str(e)[:100]}", flush=True)
+    return c["v"]
+
+
+def _tdiv(a: int, b: int) -> int:
+    """Integer division truncating toward zero, as Vyper's int256 //."""
+    return -((-a) // b) if a < 0 else a // b
+
+
+def _yb_pid_rate(pts: list) -> dict:
+    """The reward rate the PID controller offers, $ a day, at the yb_
+    samples. The driver is stateless: Merkl keeps the controller's integral
+    and passes it back each step, so it is rebuilt here.
+    (1) The integral now: the value at which the driver's
+        preview_target_apr returns Merkl's live APR.
+    (2) The window's integral path, run FORWARD like Merkl's own loop
+        (integral += error x dt, kept in [0, max_integral]) from the start
+        value that lands on (1). A backward walk would wrongly lift the
+        integral off its floor at 0 through stretches of negative error.
+    (3) Each sample: preview_target_apr at that block with its integral,
+        x the sink TVL (the pool's crvUSD + pyUSD, scaled to Merkl's TVL),
+        / 365. The derivative term is left at 0 (kd is small).
+    pts: (block, ts, raw_signals hex, crvUSD balance, pyUSD balance)."""
+    from fetch_markets import Rpc, sel
+    from concurrent.futures import ThreadPoolExecutor
+    n = len(pts)
+    out = {"t": [p[1] for p in pts], "usd": [None] * n, "apr": [None] * n}
+    rows = []
+    for k, (b, ts, rs, cb, pb) in enumerate(pts):
+        if not rs or len(rs) < 2 + 64 * 3 or cb is None or pb is None:
+            continue
+        pr, ht = int(rs[2:66], 16), int(rs[66:130], 16)
+        if ht:
+            rows.append((k, b, ts, pr, ht, cb + pb * 10 ** 12))
+    m = _yb_merkl_now()
+    if len(rows) < 2 or not m:
+        return out
+    maxi = Rpc("ethereum").num(YB_PID_DRIVER, "max_integral()") or 0
+    scale = m["tvl"] * 1e18 / rows[-1][5]
+    tvs = [int(r[5] * scale) for r in rows]
+    S = sel("preview_target_apr(uint256,int256,uint256,int256,uint256)")
+    w = lambda v: format(v % (1 << 256), "064x")
+
+    def preview(b, tv, integ, pr):
+        for k in range(3):
+            try:
+                r = Rpc("ethereum").raw("eth_call", [
+                    {"to": YB_PID_DRIVER,
+                     "data": S + w(tv) + w(integ) + w(pr) + w(0) + w(0)},
+                    hex(b)])
+                return int(r[2:66], 16) if r and len(r) >= 66 else None
+            except Exception:
+                time.sleep(1 + k)
+        return None
+    # (1) the integral now
+    goal = int(m["apr"] * 1e18)
+    lo, hi = 0, maxi
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        v = preview(rows[-1][1], tvs[-1], mid, rows[-1][3])
+        if v is None:
+            return out
+        lo, hi = (mid, hi) if v < goal else (lo, mid)
+    i_now = hi
+
+    # (2) the forward path that ends on it
+    def forward(i0):
+        path, integ = [i0], i0
+        for j in range(1, len(rows)):
+            err = rows[j][3] - tvs[j] * 10 ** 18 // rows[j][4]
+            dt = (rows[j][2] - rows[j - 1][2]) * 10 ** 18 // 31536000
+            integ = max(0, min(maxi, integ + _tdiv(err * dt, 10 ** 18)))
+            path.append(integ)
+        return path
+    lo, hi = 0, maxi
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if forward(mid)[-1] < i_now else (lo, mid)
+    path = forward(hi)
+    path[-1] = i_now
+
+    # (3) the offered APR and $ a day at every sample
+    def one(j):
+        return j, preview(rows[j][1], tvs[j], path[j], rows[j][3])
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for j, a in ex.map(one, range(len(rows))):
+            if a is not None:
+                out["apr"][rows[j][0]] = round(a / 1e16, 3)
+                out["usd"][rows[j][0]] = round(a * tvs[j] / 1e36 / 365)
+    return out
 
 
 def _merkl_get(path: str):

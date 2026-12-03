@@ -1256,6 +1256,7 @@
           <button type="button" data-v="pps">Profits</button>
           <button type="button" data-v="cap">Deposit caps</button>
           <button type="button" data-v="pidbal">MerklPIDDriver USD</button>
+          <button type="button" data-v="pidrate">PID reward rate</button>
           <button type="button" data-v="sink">pyUSD pool</button>
         </div>
       </fieldset>
@@ -6179,6 +6180,17 @@ window.loadYbTab = async function loadYbTab() {
                 color: "#e3b341" }],
       pre: "$", signed: false, unit: "" });
   }
+  // The reward rate the PID controller offers the sink pool's LPs, $ a
+  // day, at the window's samples. Rebuilt on the server from the driver's
+  // preview_target_apr (Merkl keeps the controller's state off-chain); the
+  // newest point is Merkl's live rate.
+  function renderPidRate(d) {
+    const p = d.pid_rate || { t: d.t, usd: [] };
+    renderLine({ t: p.t }, {
+      title: "Reward rate of the Yield Basis PID controller — $ a day",
+      label: "reward rate", vals: p.usd,
+      pre: "$", signed: false, unit: " a day" });
+  }
   // pyUSD/crvUSD, the pool Yield Basis pays to hold crvUSD (the
   // MerklPIDDriver's sink pool). Top: its TVL. Bottom: what YB paid it per
   // day in USD: YB tokens streamed on its Curve gauge, and crvUSD through
@@ -6345,6 +6357,7 @@ window.loadYbTab = async function loadYbTab() {
     const mode = document.getElementById("yb_chartsel").dataset.value;
     if (mode === "np") return renderNetPressure(d);
     if (mode === "pidbal") return renderPidBalance(d);
+    if (mode === "pidrate") return renderPidRate(d);
     if (mode === "sink") return renderSink();
     const usdMode = mode === "tvlusd" || mode === "don";
     const ppsMode = mode === "pps";
@@ -6596,6 +6609,7 @@ window.loadYbTab = async function loadYbTab() {
                     tvlcoins: "tvl-coins", don: "donation-reserve",
                     pps: "profits", cap: "deposit-caps",
                     np: "net-pressure", pidbal: "pid-balance",
+                    pidrate: "pid-reward-rate",
                     sink: "pyusd-pool" };
   {
     const want = (location.pathname.split("/").filter(Boolean)[1] || "")
