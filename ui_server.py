@@ -3488,6 +3488,15 @@ class Handler(BaseHTTPRequestHandler):
                 oc = rec.get("params")
                 if oc:
                     h = {**h, "oc": oc}
+                    # the history can be hours older than the probe: today's
+                    # point takes the probe's value, so a change shows in
+                    # the chart as soon as it shows in the table
+                    t = h.get("t") or []
+                    if t and t[-1] == int(time.time()) // _PH_DAY * _PH_DAY:
+                        for k, f in (("maet", "ma_exp_time"),
+                                     ("dmat", "D_ma_time")):
+                            if h.get(k) and oc.get(f):
+                                h[k] = h[k][:-1] + [oc[f]]
                 # a two-coin crypto pool's bonding curve, asked of its MATH
                 # contract by the impl-map cycle ("stableswap" = an FXSwap build)
                 if rec.get("curve"):
