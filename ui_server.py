@@ -217,6 +217,17 @@ def _pk_warm() -> None:
     except Exception:
         pass
 _YB_CACHE: dict = {}                          # /yb, keyed (days, points)
+# per window: the answers of its past sample blocks, kept while the list of
+# calls stays the same ("sig"); only blocks YB_FINAL_BLOCKS deep are kept
+_YB_SAMPLES: dict = {}
+YB_FINAL_BLOCKS = 64                          # two epochs: final
+# what never changes: token (symbol, decimals); and the last market count,
+# to size the next market-list multicall
+_YB_STATIC: dict = {"n_mk": 12, "tokens": {}}
+# MerklPIDDriver's settings, in the order _pid_preview takes them
+YB_PID_PARAMS = ("feedforward_gain()", "kp()", "ki()", "kd()",
+                 "max_integral()", "sink_cap()", "dead_band()",
+                 "sink_per_offer()", "d_filter_time()")
 
 
 def _yb_series(days: int, points: int) -> dict:
@@ -224,7 +235,8 @@ def _yb_series(days: int, points: int) -> dict:
     sampled at `points` blocks over the last `days`. Mirrors yield-basis/
     yb-research-scripts plot_yb_pools_imbalance.py: markets 3..5 on the YB
     factory, imbalance = b0 / (b0 + b1*10^(18-dec)*price_oracle/1e18)."""
-    from fetch_markets import Rpc, _num, _addr, sel, MULTICALL3
+    from fetch_markets import Rpc, _num, _addr, _string, sel, MULTICALL3
+    from mq_strict import mq_strict
     FACTORY = "0x370a449FeBb9411c95bf897021377fe0B7D100c0"
     rpc = Rpc("ethereum")
     head = int(rpc.raw("eth_blockNumber", []), 16)
@@ -232,7 +244,44 @@ def _yb_series(days: int, points: int) -> dict:
     # same three 2025 BTC pools, 6 is the 2025 WETH pool, 7-10 are the
     # newer (May 2026) pools that now hold most of the TVL. The research
     # script's hard-coded 3..5 only saw the old set.
-    n_mk = rpc.num(FACTORY, "market_count()") or 0
+    # the market list, the stakers and the driver's pressure_lts: two
+    # multicalls (a call past the end of a list reverts and comes back
+    # None; a multicall the RPC dropped raises and the window we have stays)
+    PID_DRIVER = "0x5b13273F3B584fE6864A2fde89e8F90B7e790D1c"
+    ask_n = _YB_STATIC["n_mk"] + 4
+    while True:
+        first = mq_strict(
+            rpc, [(FACTORY, "market_count()", None)]
+            + [(FACTORY, "markets(uint256)", i) for i in range(ask_n)]
+            + [(PID_DRIVER, "pressure_lts(uint256)", i) for i in range(16)])
+        if first[0] is None:
+            raise RuntimeError("the YB market list did not answer")
+        n_mk = _num(first[0])
+        if n_mk <= ask_n:
+            break
+        ask_n = n_mk + 4
+    _YB_STATIC["n_mk"] = n_mk
+    mk = []
+    for i in range(n_mk):
+        r = first[1 + i]
+        if not r:
+            raise RuntimeError(f"markets({i}) did not answer")
+        mk.append(["0x" + r[2:][k * 64:(k + 1) * 64][24:] for k in range(4)])
+    # token symbol and decimals never change: asked once per token
+    tok, miss = _YB_STATIC["tokens"], {}
+    new = sorted({w[0] for w in mk if int(w[1], 16) and w[0] not in tok})
+    with_lt = [w[3] for w in mk if int(w[1], 16) and int(w[3], 16)]
+    second = mq_strict(
+        rpc, [c for a in new for c in ((a, "symbol()", None),
+                                       (a, "decimals()", None))]
+        + [(lt, "staker()", None) for lt in with_lt])
+    for k, a in enumerate(new):
+        sy, de = _string(second[2 * k]), _num(second[2 * k + 1])
+        if sy and de:
+            tok[a] = (sy, de)
+        else:                       # as before for a token that will not say
+            miss[a] = (sy or a[:8], de or 18)
+    stakers = dict(zip(with_lt, second[2 * len(new):]))
     pools, seen = [], set()
     # LTs (leverage tokens) are per MARKET, not per pool: markets 1 and 4
     # share the cbBTC pool but have different LTs. Profits (pricePerShare,
@@ -240,20 +289,15 @@ def _yb_series(days: int, points: int) -> dict:
     lts = []
     sym_cache: dict = {}
     for i in range(n_mk):
-        r = rpc.q(FACTORY, "markets(uint256)", i)
-        words = ["0x" + r[2:][k * 64:(k + 1) * 64][24:] for k in range(4)]
-        asset, pool, amm, lt = words[0], words[1], words[2], words[3]
+        asset, pool, amm, lt = mk[i]
         if int(pool, 16) == 0:
             continue
         if asset not in sym_cache:
-            sym_cache[asset] = (rpc.string(asset, "symbol()") or asset[:8],
-                                rpc.num(asset, "decimals()") or 18)
+            sym_cache[asset] = tok.get(asset) or miss[asset]
         sym, dec = sym_cache[asset]
         if int(lt, 16):
-            try:
-                staker = "0x" + rpc.q(lt, "staker()")[-40:]
-            except Exception:
-                staker = None
+            st_ = stakers.get(lt)
+            staker = "0x" + st_[-40:] if st_ else None
             lts.append({"symbol": sym, "lt": lt, "amm": amm, "pool": pool,
                         "staker": staker, "market_index": i})
         if pool in seen:
@@ -282,21 +326,23 @@ def _yb_series(days: int, points: int) -> dict:
     # funded by a share of YB admin fees. Its crvUSD reserve, and the net
     # pressure it adds up over its pressure_lts (YBNetPressure, per market:
     # AMM debt - crvUSD in the LP; > 0 = crvUSD to be bought back)
-    PID_DRIVER = "0x5b13273F3B584fE6864A2fde89e8F90B7e790D1c"
     NET_PRESSURE = "0x7FBA07C40Ad1985f023e144E5732784aD6051591"
     plts = []
-    for i in range(16):
-        try:
-            v = rpc.q(PID_DRIVER, "pressure_lts(uint256)", i)
-        except Exception:
-            break
+    for v in first[1 + ask_n:]:
         if not v or len(v) < 66 or int(v, 16) == 0:
             break
         plts.append("0x" + v[-40:])
     lt_label = {l["lt"].lower(): l["label"] for l in lts}
     plabels = [lt_label.get(a.lower(), a[:10]) for a in plts]
-    blocks = [head - int((days * 7200) * (1 - k / (points - 1)))
-              for k in range(points)]
+    # Samples sit on a fixed block grid (multiples of the window's step)
+    # plus the head. A past block's answers never change, so a refresh reads
+    # only the head and the grid blocks it has not read yet (_YB_SAMPLES);
+    # a window that slid with the head re-read all its blocks every time.
+    # The grid starts at or before the window's start, never after it.
+    step = days * 7200 / (points - 1)
+    blocks = sorted({int(m * step) for m in
+                     range(max(0, int((head - days * 7200) // step)),
+                           int(head // step) + 1)} | {head})
     # crvUSD/USD aggregator (AggregateStablePrice) so the USD view of the
     # balances chart is real USD, not crvUSD-equivalent
     CRVUSD_AGG = "0x18672b1b0c623a30089A280Ed9256379fb0E4E62"
@@ -339,25 +385,39 @@ def _yb_series(days: int, points: int) -> dict:
     calls += [(PID_DRIVER, "raw_signals()", None),
               (YB_CRVUSD, "balanceOf(address)", int(YB_SINK_POOL, 16)),
               (YB_PYUSD, "balanceOf(address)", int(YB_SINK_POOL, 16))]
+    # the controller's settings at the block: with raw_signals they are all
+    # preview_target_apr reads, so _yb_pid_rate can run its steps here
+    PAR0 = len(calls)
+    calls += [(PID_DRIVER, f, None) for f in YB_PID_PARAMS]
 
     # one multicall per sampled block; 8 in flight (own Rpc per thread —
     # Rpc reorders its endpoint list on failure) cuts a cold 120-point
     # window from ~2 min to ~15 s on the public RPCs
     def sample(b):
+        # strict: a sample with a chunk the RPC dropped fails as a whole
+        # (plain mq would return it with holes) and is never kept
         try:
-            return b, Rpc("ethereum").mq(calls, block=hex(b))
+            return b, mq_strict(Rpc("ethereum"), calls, block=hex(b))
         except Exception:
             return b, None
+    sig = hashlib.sha1(repr(calls).encode()).hexdigest()
+    mem = _YB_SAMPLES.get((days, points)) or {}
+    known = mem.get("rows", {}) if mem.get("sig") == sig else {}
+    results = {b: known[b] for b in blocks if b in known}
+    todo = [b for b in blocks if b not in results]
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=8) as ex:
-        results = dict(ex.map(sample, blocks))
+        results.update(ex.map(sample, todo))
     # a throttled burst leaves holes; one sequential retry pass fills most
-    for b in [b for b in blocks if not results.get(b)]:
+    for b in [b for b in todo if not results.get(b)]:
         results[b] = sample(b)[1]
     n_ok = sum(1 for b in blocks if results.get(b))
     if n_ok < points // 2:
         # don't let a bad RPC spell overwrite a good cached window
         raise RuntimeError(f"RPC sampled only {n_ok}/{points} blocks")
+    _YB_SAMPLES[(days, points)] = {"sig": sig, "rows": {
+        b: results[b] for b in blocks
+        if results.get(b) and head - b >= YB_FINAL_BLOCKS}}
 
     series = {p["label"]: [] for p in pools}
     asset_bal = {p["label"]: [] for p in pools}   # asset leg, whole units
@@ -442,7 +502,8 @@ def _yb_series(days: int, points: int) -> dict:
                        if rv is not None else None)
         pid_pts.append((b, ts, usd_per_crvusd, rv, _num(res[SUP0])))
         rate_pts.append((b, ts, res[RATE0], _num(res[RATE0 + 1]),
-                         _num(res[RATE0 + 2])))
+                         _num(res[RATE0 + 2]),
+                         [_num(x) for x in res[PAR0:PAR0 + len(YB_PID_PARAMS)]]))
         for k, lb in enumerate(plabels):
             x = res[PID0 + 1 + k]                # (int256 net, uint256 half_tvl)
             if x and len(x) >= 130:
@@ -687,6 +748,27 @@ def _tdiv(a: int, b: int) -> int:
     return -((-a) // b) if a < 0 else a // b
 
 
+def _pid_preview(par, pr, ht, mr, tv, integ):
+    """MerklPIDDriver.preview_target_apr(tv, integ, pr, 0, 0) -> target_apr,
+    run here in the contract's own integer steps. pr, ht, mr: the block's
+    raw_signals (pressure, half_tvl, market rate); par: its settings
+    (YB_PID_PARAMS). With the previous pressure = pr and dt = 0 the
+    derivative term is 0. None where the contract reverts."""
+    if None in par or not ht:
+        return None
+    s = lambda v: v - (1 << 256) if v >> 255 else v          # int256
+    ff, kp, ki, _kd, maxi, cap = (s(v) for v in par[:6])
+    dead, spo, dft = par[6:]
+    P = 10 ** 18
+    if not spo or dft * P // 31536000 == 0:   # it divides by these
+        return None
+    error = pr - tv * P // ht
+    integral = max(0, min(integ, maxi))
+    target = min(_tdiv(ff * pr, P) + _tdiv(kp * error, P)
+                 + _tdiv(ki * integral, P), cap)
+    return (max(dead + _tdiv(target * P, spo), P) - P) * mr // P
+
+
 def _yb_pid_rate(pts: list) -> dict:
     """The reward rate the PID controller offers, $ a day, at the yb_
     samples. The driver is stateless: Merkl keeps the controller's integral
@@ -700,28 +782,36 @@ def _yb_pid_rate(pts: list) -> dict:
     (3) Each sample: preview_target_apr at that block with its integral,
         x the sink TVL (the pool's crvUSD + pyUSD, scaled to Merkl's TVL),
         / 365. The derivative term is left at 0 (kd is small).
-    pts: (block, ts, raw_signals hex, crvUSD balance, pyUSD balance)."""
+    preview_target_apr is run here (_pid_preview) from each block's sampled
+    raw_signals and settings, not asked of the node once per sample and
+    search step; three samples per call are still asked and compared, and
+    one difference sends the whole call back to the node.
+    pts: (block, ts, raw_signals hex, crvUSD balance, pyUSD balance,
+    settings)."""
     from fetch_markets import Rpc, sel
     from concurrent.futures import ThreadPoolExecutor
     n = len(pts)
     out = {"t": [p[1] for p in pts], "usd": [None] * n, "apr": [None] * n}
     rows = []
-    for k, (b, ts, rs, cb, pb) in enumerate(pts):
+    for k, (b, ts, rs, cb, pb, par) in enumerate(pts):
         if not rs or len(rs) < 2 + 64 * 3 or cb is None or pb is None:
             continue
         pr, ht = int(rs[2:66], 16), int(rs[66:130], 16)
         if ht:
-            rows.append((k, b, ts, pr, ht, cb + pb * 10 ** 12))
+            rows.append((k, b, ts, pr, ht, cb + pb * 10 ** 12,
+                         int(rs[130:194], 16), par))
     m = _yb_merkl_now()
     if len(rows) < 2 or not m:
         return out
-    maxi = Rpc("ethereum").num(YB_PID_DRIVER, "max_integral()") or 0
+    maxi = rows[-1][7][4]              # max_integral at the head sample
+    if maxi is None:
+        maxi = Rpc("ethereum").num(YB_PID_DRIVER, "max_integral()") or 0
     scale = m["tvl"] * 1e18 / rows[-1][5]
     tvs = [int(r[5] * scale) for r in rows]
     S = sel("preview_target_apr(uint256,int256,uint256,int256,uint256)")
     w = lambda v: format(v % (1 << 256), "064x")
 
-    def preview(b, tv, integ, pr):
+    def ask(b, tv, integ, pr):
         for k in range(3):
             try:
                 r = Rpc("ethereum").raw("eth_call", [
@@ -732,12 +822,28 @@ def _yb_pid_rate(pts: list) -> dict:
             except Exception:
                 time.sleep(1 + k)
         return None
+
+    def here(j, integ):
+        r = rows[j]
+        return _pid_preview(r[7], r[3], r[4], r[6], tvs[j], integ)
+    # the head sample and two others, asked of the node at an integral of
+    # their own: all three must equal the steps run here
+    pick = sorted({len(rows) - 1, rows[-1][1] % len(rows),
+                   rows[-1][1] // 7 % len(rows)})
+    local = all(ask(rows[j][1], tvs[j], maxi * (i + 1) // 4, rows[j][3])
+                == here(j, maxi * (i + 1) // 4) is not None
+                for i, j in enumerate(pick))
+    if not local:
+        print("[ui] yb_ pid rate: the steps run here differ from the "
+              "driver's, asking the node instead", flush=True)
+    preview = (lambda j, integ: here(j, integ)) if local else \
+        (lambda j, integ: ask(rows[j][1], tvs[j], integ, rows[j][3]))
     # (1) the integral now
     goal = int(m["apr"] * 1e18)
     lo, hi = 0, maxi
     while hi - lo > 1:
         mid = (lo + hi) // 2
-        v = preview(rows[-1][1], tvs[-1], mid, rows[-1][3])
+        v = preview(len(rows) - 1, mid)
         if v is None:
             return out
         lo, hi = (mid, hi) if v < goal else (lo, mid)
@@ -761,8 +867,8 @@ def _yb_pid_rate(pts: list) -> dict:
 
     # (3) the offered APR and $ a day at every sample
     def one(j):
-        return j, preview(rows[j][1], tvs[j], path[j], rows[j][3])
-    with ThreadPoolExecutor(max_workers=8) as ex:
+        return j, preview(j, path[j])
+    with ThreadPoolExecutor(max_workers=1 if local else 8) as ex:
         for j, a in ex.map(one, range(len(rows))):
             if a is not None:
                 out["apr"][rows[j][0]] = round(a / 1e16, 3)

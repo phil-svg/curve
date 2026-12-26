@@ -29,6 +29,7 @@ sys.path.insert(0, str(HERE / "fetchers"))
 from common import sel  # noqa: E402
 from fetch_markets import Rpc  # noqa: E402
 from fetch_lp import YB_FACTORY, http, pegkeepers  # noqa: E402
+from mq_strict import mq_strict  # noqa: E402
 
 OUT = HERE / "data" / "impl_map.json"
 
@@ -52,6 +53,16 @@ POOL_PROBES = [("gamma()", None), ("version()", None), ("base_pool()", None),
                # EMA-time params: on-chain only, surfaced on pool pages
                ("ma_exp_time()", None), ("D_ma_time()", None),
                ("ma_time()", None)]
+
+# the probes whose ANSWER matters (it can change); the others only tell what
+# kind of contract this is, which a deployed contract cannot change
+PARAM_PROBES = POOL_PROBES[-3:]
+# On ethereum what a pool or a policy contract IS (impl, version, curve; policy
+# kind) is settled by its first full probe and then kept: a run re-reads the
+# EMA times and each controller's current policy address, and probes in full
+# only what is not settled yet. Once a day every contract is probed in full
+# again, so a wrong first verdict cannot stay.
+FULL_EVERY_S = 86400
 
 POLICY_PROBES = [("sigma()", None), ("rate0()", None), ("min_rate()", None),
                  ("max_rate()", None), ("target_utilization()", None),
@@ -190,23 +201,35 @@ def main() -> None:
     pools = {}
     # a MATH contract's curve never changes: verdicts are kept across runs
     curves: dict[str, str] = dict(prev.get("math_curves") or {})
+    prev_pools = prev.get("pools", {}) or {}
+    full = time.time() - (prev.get("full_probe_at") or 0) >= FULL_EVERY_S
+    full_ok = False
     for ch, rows in cen.items():
         addrs = [r[0].lower() for r in rows if isinstance(r, list) and r]
         try:
             rpc = rpc_for(ch)
-            calls = [(a, fn, arg) for a in addrs for fn, arg in POOL_PROBES]
-            res = rpc.mq(calls)
-            P = len(POOL_PROBES)
-            for i, a in enumerate(addrs):
-                m = {fn: res[i * P + j] for j, (fn, _)
-                     in enumerate(POOL_PROBES)}
-                impl = classify_pool(m, a, yb_pools)
-                ver = None
-                if m["version()"] and len(m["version()"]) >= 130:
-                    b = bytes.fromhex(m["version()"][2:])
-                    ln = int.from_bytes(b[32:64], "big")
-                    ver = b[64:64 + ln].decode("utf-8", "replace").strip() \
-                        or None
+            settled = {}
+            if ch == "ethereum" and not full:
+                for a in addrs:
+                    p = prev_pools.get(f"{ch}:{a}") or {}
+                    two = p.get("impl") in ("twocrypto", "yb_twocrypto")
+                    if p.get("verified") \
+                            and p.get("impl") not in (None, "unknown") \
+                            and (p["impl"] == "yb_twocrypto") == (a in yb_pools) \
+                            and (p.get("curve") or not two):
+                        settled[a] = p
+            probes = {a: PARAM_PROBES if a in settled else POOL_PROBES
+                      for a in addrs}
+            calls = [(a, fn, arg) for a in addrs for fn, arg in probes[a]]
+            # on ethereum a multicall the RPC dropped fails the sweep (the
+            # previous map is kept below) instead of reading as "no such
+            # function" and settling a wrong kind
+            res = mq_strict(rpc, calls) if ch == "ethereum" else rpc.mq(calls)
+            full_ok = full_ok or ch == "ethereum"
+            i = 0
+            for a in addrs:
+                m = {fn: res[i + j] for j, (fn, _) in enumerate(probes[a])}
+                i += len(probes[a])
                 oc = {}
                 for fn, key in (("ma_exp_time()", "ma_exp_time"),
                                 ("D_ma_time()", "D_ma_time"),
@@ -216,6 +239,21 @@ def main() -> None:
                         v = int(x[:66], 16)
                         if 0 < v < 10**9:
                             oc[key] = v
+                if a in settled:
+                    p = settled[a]
+                    pools[f"{ch}:{a}"] = {
+                        "impl": p["impl"], "verified": True,
+                        **({"version": p["version"]} if p.get("version") else {}),
+                        **({"curve": p["curve"]} if p.get("curve") else {}),
+                        **({"params": oc} if oc else {})}
+                    continue
+                impl = classify_pool(m, a, yb_pools)
+                ver = None
+                if m["version()"] and len(m["version()"]) >= 130:
+                    b = bytes.fromhex(m["version()"][2:])
+                    ln = int.from_bytes(b[32:64], "big")
+                    ver = b[64:64 + ln].decode("utf-8", "replace").strip() \
+                        or None
                 curve = None
                 if impl in ("twocrypto", "yb_twocrypto") and m["MATH()"] \
                         and int(m["MATH()"], 16):
@@ -248,15 +286,24 @@ def main() -> None:
     for ch, mkts in by_chain.items():
         try:
             rpc = rpc_for(ch)
-            cur = rpc.mq([(m["controller"], "monetary_policy()", None)
-                          for m in mkts])
+            mq = (lambda c: mq_strict(rpc, c)) if ch == "ethereum" else rpc.mq
+            cur = mq([(m["controller"], "monetary_policy()", None)
+                      for m in mkts])
             probe_addrs = []
+            kept = {}        # same policy contract as last run: kind kept
             for m, r in zip(mkts, cur):
                 pol = ("0x" + r[-40:]) if r and len(r) >= 42 else m.get("policy")
                 probe_addrs.append((m, pol))
-            calls = [(pol, fn, arg) for _, pol in probe_addrs if pol
+                old = prev_pol.get(f"{ch}:{m['controller'].lower()}") or {}
+                if ch == "ethereum" and not full and pol \
+                        and old.get("verified") \
+                        and old.get("policy") == pol.lower() \
+                        and old.get("kind") not in (None, "unknown"):
+                    kept[m["controller"].lower()] = old["kind"]
+            calls = [(pol, fn, arg) for m, pol in probe_addrs
+                     if pol and m["controller"].lower() not in kept
                      for fn, arg in POLICY_PROBES]
-            res = rpc.mq(calls) if calls else []
+            res = mq(calls) if calls else []
             P = len(POLICY_PROBES)
             i = 0
             for m, pol in probe_addrs:
@@ -265,12 +312,15 @@ def main() -> None:
                     policies[key] = {"policy": None, "kind": "unknown",
                                      "verified": False}
                     continue
-                mk = {fn: res[i * P + j] for j, (fn, _)
-                      in enumerate(POLICY_PROBES)}
-                mk.setdefault("peg_keepers(uint256)", None)
-                i += 1
+                kind = kept.get(m["controller"].lower())
+                if kind is None:
+                    mk = {fn: res[i * P + j] for j, (fn, _)
+                          in enumerate(POLICY_PROBES)}
+                    mk.setdefault("peg_keepers(uint256)", None)
+                    i += 1
+                    kind = classify_policy(mk)
                 ent = {"policy": pol.lower(),
-                       "kind": classify_policy(mk), "verified": True}
+                       "kind": kind, "verified": True}
                 old = prev_pol.get(key)
                 hist = list((old or {}).get("swaps") or [])
                 if old and old.get("policy") \
@@ -311,7 +361,9 @@ def main() -> None:
 
     out = {"fetched_at": int(time.time()), "pools": pools,
            "policies": policies, "pegkeepers": pks, "yb": yb,
-           "math_curves": curves}
+           "math_curves": curves,
+           "full_probe_at": int(time.time()) if full and full_ok
+           else prev.get("full_probe_at") or 0}
     tmp = OUT.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(out))
     tmp.replace(OUT)

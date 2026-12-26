@@ -442,18 +442,26 @@ def refresh_values() -> None:
            ("price_oracle()", "ema"), ("price_oracle(uint256)", "ema0"),
            ("getRate()", "grate"), ("stEthPerToken()", "srate"),
            ("exchangeRate()", "xrate")]
-    per_chain: dict[str, set] = {}
+    # a node is asked only what its type can use below: price() always,
+    # then the share rate of a vault, the rate getters of a rate node, the
+    # EMA of a pool or adapter (all seven were asked of every node)
+    by_type = {"vault": ("rate",), "rate": ("grate", "srate", "xrate"),
+               "pool": ("ema", "ema0"), "adapter": ("ema", "ema0")}
+    per_chain: dict[str, dict] = {}
     for m in mkts.values():
-        for a in (m.get("nodes") or {}):
-            per_chain.setdefault(m["chain"], set()).add(a)
+        for a, n in (m.get("nodes") or {}).items():
+            per_chain.setdefault(m["chain"], {}).setdefault(
+                a, {"price"}).update(by_type.get(n.get("type"), ()))
     t0 = time.time()
-    for chain, addr_set in per_chain.items():
+    for chain, want in per_chain.items():
         try:
             rpc = Rpc(chain)
-            addrs = sorted(addr_set)
+            addrs = sorted(want)
             calls = []
             for a in addrs:
                 for fn, _tag in fns:
+                    if _tag not in want[a]:
+                        continue
                     d = sel(fn)
                     if "uint256" in fn:
                         arg = 10 ** 18 if fn.startswith("convertToAssets") else 0
@@ -467,6 +475,8 @@ def refresh_values() -> None:
             for a in addrs:
                 v = {}
                 for fn, tag in fns:
+                    if tag not in want[a]:
+                        continue
                     n_ = _num(res[k])
                     k += 1
                     if n_:

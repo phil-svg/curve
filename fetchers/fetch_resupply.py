@@ -23,7 +23,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fetch_markets import Rpc, _num, _addr, MULTICALL3  # noqa: E402
+from fetch_markets import Rpc, _num, _addr, _string, MULTICALL3  # noqa: E402
+from mq_strict import mq_strict  # noqa: E402
 
 OUT = HERE / "data" / "resupply.json"
 REGISTRY = "0x10101010E0C3171D894B71B3400668aF311e7D94"
@@ -45,17 +46,27 @@ def markets(rpc: Rpc) -> list[dict]:
             (HERE / "data" / "llm.json").read_text())["markets"].items()}
     except (OSError, ValueError, KeyError):
         names = {}
+    # two multicalls for all pairs (one request per pair and question
+    # before): each pair's collateral and name, then each vault's asset and
+    # controller
+    pq = mq_strict(rpc, [(p, "collateral()", None) for p in pairs]
+                   + [(p, "name()", None) for p in pairs])
+    vaults = [_addr(r) for r in pq[:n]]
+    uniq = sorted({v for v in vaults if v})
+    vq = mq_strict(rpc, [c for v in uniq for c in ((v, "asset()", None),
+                                                   (v, "controller()", None))])
+    of = {v: (_addr(vq[2 * i]), _addr(vq[2 * i + 1]))
+          for i, v in enumerate(uniq)}
     out: dict[str, dict] = {}
-    for p in pairs:
-        vault = _addr(rpc.q(p, "collateral()"))
+    for p, vault, nm in zip(pairs, vaults, pq[n:]):
         # crvUSD pairs on LlamaLend only: the vault lends crvUSD and has a
         # controller (Fraxlend collateral has neither)
-        if not vault or (_addr(rpc.q(vault, "asset()")) or "") != CRVUSD:
+        if not vault or (of[vault][0] or "") != CRVUSD:
             continue
-        ctrl = _addr(rpc.q(vault, "controller()"))
+        ctrl = of[vault][1]
         if not ctrl or int(ctrl, 16) == 0:
             continue
-        name = rpc.string(p, "name()") or ""
+        name = _string(nm) or ""
         m = out.setdefault(vault, {
             "vault": vault, "controller": ctrl, "v2": "CurveLendV2" in name,
             "name": names.get(ctrl) or (name.split("crvUSD/")[-1]

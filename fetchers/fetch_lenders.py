@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(HERE / "pylib"))
 sys.path.insert(0, str(HERE / "sim"))
 from fetch_markets import Rpc, _num, LEND_VAULTS_API  # noqa: E402
+from mq_strict import mq_strict  # noqa: E402
 
 BAD = HERE / "data" / "baddebt.json"
 SCAN = HERE / "data" / "lenders_scan.json"
@@ -51,23 +52,32 @@ def creation_block(rpc: Rpc, addr: str, head: int) -> int:
 
 def log_cap_in(msg: str) -> int | None:
     """The block-range cap a provider states when it rejects a getLogs
-    range: "max block range: 10000", "exceeds the 500-block limit"."""
+    range: "max block range: 10000", "exceeds the 500-block limit",
+    "maximum [from, to] blocks distance: 10000" (kava), "exceeds the
+    maximum of 100 blocks" (avax), "maximum 1000 blocks" (tenderly)."""
     import re
     m = (re.search(r"max(?:imum)? block range:?\s*(\d+)", msg)
-         or re.search(r"(\d+)[- ]block (?:limit|range)", msg))
+         or re.search(r"(\d+)[- ]block (?:limit|range)", msg)
+         or re.search(r"blocks distance:?\s*(\d+)", msg)
+         or re.search(r"maximum (?:of )?(\d+) blocks", msg))
     return int(m.group(1)) if m and int(m.group(1)) > 1 else None
 
 
-def get_logs_split(rpc: Rpc, flt: dict, frm: int, to: int) -> list:
+def get_logs_split(rpc: Rpc, flt: dict, frm: int, to: int,
+                   deadline: float | None = None) -> list:
     """One getLogs filter over [frm, to], split to the provider's block
     cap: a cap stated in a rejection is kept on the rpc and used up front
-    from then on, anything else halves the range."""
+    from then on, anything else halves the range. Past `deadline` no new
+    request starts (raises)."""
     cap = getattr(rpc, "log_cap", None)
     if cap and to - frm + 1 > cap:
         out = []
         for lo in range(frm, to + 1, cap):
-            out += get_logs_split(rpc, flt, lo, min(lo + cap - 1, to))
+            out += get_logs_split(rpc, flt, lo, min(lo + cap - 1, to),
+                                  deadline)
         return out
+    if deadline is not None and time.time() > deadline:
+        raise RuntimeError("log-scan deadline exceeded")
     try:
         return rpc.raw("eth_getLogs", [{**flt, "fromBlock": hex(frm),
                                         "toBlock": hex(to)}])
@@ -80,20 +90,24 @@ def get_logs_split(rpc: Rpc, flt: dict, frm: int, to: int) -> list:
         sub = lim or (to - frm + 1) // 2
         out = []
         for lo in range(frm, to + 1, sub):
-            out += get_logs_split(rpc, flt, lo, min(lo + sub - 1, to))
+            out += get_logs_split(rpc, flt, lo, min(lo + sub - 1, to),
+                                  deadline)
         return out
 
 
 def transfer_tos(rpc: Rpc, addrs: list[str], frm: int, to: int,
                  budget: list[int], step: int | None = None,
-                 deadline: float | None = None) -> dict[str, set[str]]:
+                 deadline: float | None = None,
+                 touched: dict | None = None) -> dict[str, set[str]]:
     """Transfer recipients per contract for [frm, to] in one address-array
     getLogs pass, splitting the range when a provider rejects it (a stated
     "max(imum) block range N" is used directly). `step` forces a chunk size
     up front — for providers that answer over-long ranges with a silent
     empty list instead of an error (rpc.frax.com). budget[0] caps total
     requests; exhausting it raises — a partial holder set must never pass
-    as complete."""
+    as complete. `touched`, when given, collects per contract every sender
+    and receiver of the Transfers seen (the addresses whose balance can
+    have changed)."""
     if frm > to:
         return {}
     # a cap the provider stated on an earlier rejection (Dwellir: 500
@@ -105,7 +119,7 @@ def transfer_tos(rpc: Rpc, addrs: list[str], frm: int, to: int,
         out: dict[str, set[str]] = {}
         for lo in range(frm, to + 1, step):
             part = transfer_tos(rpc, addrs, lo, min(lo + step - 1, to),
-                                budget, step, deadline)
+                                budget, step, deadline, touched)
             for a, s in part.items():
                 out.setdefault(a, set()).update(s)
         return out
@@ -124,6 +138,10 @@ def transfer_tos(rpc: Rpc, addrs: list[str], frm: int, to: int,
             if len(tp) >= 3 and tp[0] == TRANSFER:
                 out.setdefault(lg["address"].lower(), set()).add(
                     "0x" + tp[2][-40:].lower())
+                if touched is not None:
+                    touched.setdefault(lg["address"].lower(), set()).update(
+                        ("0x" + tp[1][-40:].lower(),
+                         "0x" + tp[2][-40:].lower()))
         return out
     except Exception as e:
         if to - frm < 2:
@@ -136,18 +154,20 @@ def transfer_tos(rpc: Rpc, addrs: list[str], frm: int, to: int,
         for lo in range(frm, to + 1, sub):
             part = transfer_tos(rpc, addrs, lo,
                                 min(lo + sub - 1, to), budget,
-                                deadline=deadline)
+                                deadline=deadline, touched=touched)
             for a, s in part.items():
                 out.setdefault(a, set()).update(s)
         return out
 
 
 def scan_holders(rpc: Rpc, addrs: list[str], head: int, cache: dict,
-                 step: int | None = None) -> dict[str, set[str]]:
+                 step: int | None = None) -> tuple:
     """Ever-holders per contract via one shared chunked Transfer-log pass,
     incremental from each contract's cached last-scanned block. New
     contracts start at their creation block (binary-searched in parallel,
-    cached)."""
+    cached). Returns (holders, touched, scanned_to_before): per contract
+    the ever-holders, the senders and receivers of the Transfers this pass
+    saw, and the block its scan had reached before this pass."""
     fresh = [a for a in addrs if cache.get(a, {}).get("last") is None
              and f"_created:{a}" not in cache]
     if fresh:
@@ -160,7 +180,10 @@ def scan_holders(rpc: Rpc, addrs: list[str], head: int, cache: dict,
             for a in addrs}
     frm = min(cache[f"_created:{a}"] if e["last"] is None else e["last"] + 1
               for a, e in ents.items())
-    tos = transfer_tos(rpc, addrs, frm, head, [MAX_REQS], step)
+    before = {a: e["last"] for a, e in ents.items()}
+    touched: dict[str, set[str]] = {}
+    tos = transfer_tos(rpc, addrs, frm, head, [MAX_REQS], step,
+                       touched=touched)
     out = {}
     for a, e in ents.items():
         holders = set(e["holders"]) | tos.get(a, set())
@@ -168,20 +191,55 @@ def scan_holders(rpc: Rpc, addrs: list[str], head: int, cache: dict,
         e["holders"] = sorted(holders)
         e["last"] = head
         out[a] = holders
-    return out
+    return out, touched, before
 
 
-def balances(rpc: Rpc, token: str, addrs: list[str]) -> dict[str, int]:
+def balances(rpc: Rpc, token: str, addrs: list[str],
+             block: str = "latest", strict: bool = False) -> dict[str, int]:
     out: dict[str, int] = {}
     for i in range(0, len(addrs), 400):
         chunk = addrs[i:i + 400]
-        res = rpc.mq([(token, "balanceOf(address)", int(a, 16))
-                      for a in chunk])
+        calls = [(token, "balanceOf(address)", int(a, 16)) for a in chunk]
+        res = mq_strict(rpc, calls, block) if strict \
+            else rpc.mq(calls, block=block)
         for a, r in zip(chunk, res):
             v = _num(r)
             if v:
                 out[a] = v
     return out
+
+
+def share_balances(rpc: Rpc, chain: str, token: str, holders: set,
+                   ent: dict, touched: set, before, head: int
+                   ) -> dict[str, int]:
+    """Share balances of a vault or gauge among its ever-holders.
+
+    Ethereum: read at `head`, the block the log pass scanned to, and kept
+    in the scan cache (ent["bal"], as of ent["bal_at"]). A share balance
+    moves only in a Transfer, so while the kept balances are as of the
+    block the previous pass reached (`before`), only the senders and
+    receivers of the Transfers scanned since are read again; otherwise
+    every holder is. A multicall the RPC dropped raises: a zero that is
+    really a missing answer would stay in the kept balances.
+
+    Other chains: every holder at the provider's head, as before."""
+    if chain != "ethereum":
+        return balances(rpc, token, sorted(holders))
+    blk = hex(head)
+    if ent.get("bal") is not None and before is not None \
+            and ent.get("bal_at") == before:
+        bal = {a: int(v) for a, v in ent["bal"].items()}
+        ask = sorted(holders & touched)
+    else:
+        bal, ask = {}, sorted(holders)
+    got = balances(rpc, token, ask, blk, strict=True)
+    for a in ask:
+        bal.pop(a, None)
+    bal.update(got)
+    bal = dict(sorted(bal.items()))    # the order a full read gives
+    ent["bal"] = {a: str(v) for a, v in bal.items()}
+    ent["bal_at"] = head
+    return bal
 
 
 def main() -> None:
@@ -249,8 +307,8 @@ def main() -> None:
         # history (rpc.frax.com does) — rescan in forced 50k chunks.
         for step in (None, 50_000):
             try:
-                holders_map = scan_holders(rpc, contracts, head, ch_scan,
-                                           step)
+                holders_map, touched, before = scan_holders(
+                    rpc, contracts, head, ch_scan, step)
             except Exception as e:
                 for entry, *_ in todo:
                     entry["error"] = str(e)[:200]
@@ -259,7 +317,8 @@ def main() -> None:
                     ch_scan.pop(a, None)
                 ch_scan["_retry_after"] = time.time() + 7200
                 break
-            process_chain(rpc, todo, holders_map)
+            process_chain(rpc, todo, holders_map, ch_scan, touched, before,
+                          head)
             low = [e2 for e2, *_ in todo
                    if e2.get("coverage_pct", 100) < 50]
             if not low:
@@ -286,15 +345,21 @@ def main() -> None:
     print(f"[lenders] wrote {OUT.name}: {len(out_markets)} markets")
 
 
-def process_chain(rpc: Rpc, todo: list, holders_map: dict) -> None:
+def process_chain(rpc: Rpc, todo: list, holders_map: dict, cache: dict,
+                  touched: dict, before: dict, head: int) -> None:
     for entry, m, vault, gauge in todo:
         chain = entry["chain"]
         entry.pop("error", None)
         entry.pop("coverage_pct", None)
+        # ethereum is read at `head` throughout, so the supply, the
+        # balances and the scanned Transfers are of one block
+        at = hex(head) if chain == "ethereum" else "latest"
         try:
-            direct = balances(rpc, vault, sorted(holders_map[vault]))
+            direct = share_balances(
+                rpc, chain, vault, holders_map[vault], cache[vault],
+                touched.get(vault) or set(), before.get(vault), head)
             res = rpc.mq([(vault, "totalSupply()", None),
-                          (vault, "totalAssets()", None)])
+                          (vault, "totalAssets()", None)], block=at)
             tot_sup, tot_assets = _num(res[0]), _num(res[1])
             if not tot_sup:
                 entry["error"] = "vault totalSupply is zero"
@@ -306,9 +371,11 @@ def process_chain(rpc: Rpc, todo: list, holders_map: dict) -> None:
             staked: dict[str, int] = {}
             if gauge and gauge in direct:
                 # the gauge's vault shares belong to its stakers 1:1
-                staked = balances(rpc, gauge,
-                                  sorted(holders_map.get(gauge, set())))
-                del direct[gauge]
+                staked = share_balances(
+                    rpc, chain, gauge, holders_map.get(gauge, set()),
+                    cache[gauge], touched.get(gauge) or set(),
+                    before.get(gauge), head)
+                direct = {a: v for a, v in direct.items() if a != gauge}
             shares: dict[str, list] = {}      # addr -> [direct, via_gauge]
             for a, v in direct.items():
                 shares.setdefault(a, [0, 0])[0] += v

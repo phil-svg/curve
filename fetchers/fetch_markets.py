@@ -35,6 +35,26 @@ for _d in (HERE / "pylib", HERE / "sim"):
 from common import rpc_url, sel  # noqa: E402  (mainnet RPC + keccak selector)
 
 OUT = HERE / "data" / "markets.json"
+# What a deployed contract cannot change is asked once and kept here, per
+# chain: "tok" token -> [symbol, decimals]; "ctrl_at" factory -> {index:
+# controller} and "ctrl" controller -> [amm, collateral, borrowed] (LLV1);
+# "asset" vault token -> its ERC4626 asset; "coins" pool -> its coin slots.
+# Only answers are kept. A slot or call that did not answer is kept as "none"
+# only where the multicall is known to be complete (mq_strict, ethereum).
+STATIC = HERE / "data" / "markets_static.json"
+
+
+def static_load() -> dict:
+    try:
+        return json.loads(STATIC.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def static_save(d: dict) -> None:
+    tmp = STATIC.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(d))
+    os.replace(tmp, STATIC)
 
 OP_RPCS = ["https://optimism.gateway.tenderly.co", "https://mainnet.optimism.io",
            "https://optimism-rpc.publicnode.com",
@@ -206,7 +226,7 @@ class Rpc:
     def raw(self, method: str, params: list):
         body = json.dumps({"jsonrpc": "2.0", "method": method,
                            "params": params, "id": 1}).encode()
-        last = None
+        last = refused = None
         for url in self.urls:
             for _ in range(3):
                 try:
@@ -221,8 +241,13 @@ class Rpc:
                     return resp["result"]
                 except Exception as e:
                     last = e
+                    if refused is None and isinstance(e, RuntimeError):
+                        refused = e
                     time.sleep(0.3)
-        raise last
+        # a provider that answered and refused ("exceeds the 500-block
+        # limit") says more than a dead fallback's HTTP 403 does — callers
+        # read the block-range cap out of it (fetch_lenders.log_cap_in)
+        raise refused or last
 
     def call(self, to: str, data: str, block: str = "latest"):
         return self.raw("eth_call", [{"to": to, "data": data}, block])
@@ -406,15 +431,24 @@ def _best_venue_scan(pools: list[dict], chain: str, token: str,
     return best
 
 
-def load_tokens(rpc: Rpc, addrs: list[str], cache: dict) -> None:
-    """symbol() + decimals() for every address not yet cached — one multicall."""
+def load_tokens(rpc: Rpc, addrs: list[str], cache: dict,
+                kept: dict | None = None) -> None:
+    """symbol() + decimals() for every address not yet cached — one multicall.
+    `kept` (STATIC "tok") holds the tokens that answered both on an earlier
+    run; those are not asked again."""
     todo = [a for a in dict.fromkeys(addrs) if a not in cache]
+    for a in todo:
+        if kept and a in kept:
+            cache[a] = {"addr": a, "symbol": kept[a][0], "decimals": kept[a][1]}
+    todo = [a for a in todo if a not in cache]
     if not todo:
         return
     res = rpc.mq([(a, f, None) for a in todo for f in ("symbol()", "decimals()")])
     for k, a in enumerate(todo):
-        cache[a] = {"addr": a, "symbol": _string(res[2 * k]) or a[:8],
-                    "decimals": _num(res[2 * k + 1]) or 18}
+        sy, de = _string(res[2 * k]), _num(res[2 * k + 1])
+        cache[a] = {"addr": a, "symbol": sy or a[:8], "decimals": de or 18}
+        if kept is not None and sy and de:
+            kept[a] = [sy, de]
 
 
 CTRL_FNS = ("loan_discount()", "liquidation_discount()", "total_debt()",
@@ -426,14 +460,16 @@ AMM_FNS = ("A()", "fee()", "price_oracle()", "rate()", "get_rate_mul()")
 
 
 def read_markets_bulk(rpc: Rpc, chain: str, raw: list[tuple], toks: dict,
-                      usd: dict[str, float] | None = None
+                      usd: dict[str, float] | None = None,
+                      sc: dict | None = None
                       ) -> list[tuple[int, dict | None]]:
     """raw: (i, controller, amm, collateral, borrowed) per market. One
     multicall for all market fields + one for unseen token metadata.
     Returns (i, market-dict-or-None) preserving factory order."""
     ok = [r for r in raw
           if all(x and int(x, 16) for x in r[1:])]
-    load_tokens(rpc, [t for r in ok for t in r[3:5]], toks)
+    kept_tok = None if sc is None else sc.setdefault("tok", {})
+    load_tokens(rpc, [t for r in ok for t in r[3:5]], toks, kept_tok)
     calls = []
     for _, c, a, coll, borrowed in ok:
         calls += [(c, f, None) for f in CTRL_FNS]
@@ -514,7 +550,8 @@ def read_markets_bulk(rpc: Rpc, chain: str, raw: list[tuple], toks: dict,
 
 
 def attach_venues_bulk(rpc: Rpc, pools: list[dict], chain: str,
-                       ms: list[dict], toks: dict) -> None:
+                       ms: list[dict], toks: dict,
+                       sc: dict | None = None) -> None:
     """Pick each market's liquidation venue: biggest pair-TVL pool holding the
     collateral; if none exists (svZCHF), unwrap one ERC4626 layer via asset()
     and search for the UNDERLYING instead (svZCHF -> ZCHF redemption).
@@ -529,13 +566,22 @@ def attach_venues_bulk(rpc: Rpc, pools: list[dict], chain: str,
             miss.append(m)
     if not miss:
         return
-    ares = rpc.mq([(m["collateral"]["addr"], "asset()", None) for m in miss])
+    # a vault's asset() is fixed: an answer is kept (STATIC "asset"); a token
+    # that did not answer is asked again
+    kept_as = {} if sc is None else sc.setdefault("asset", {})
+    ask = [m for m in miss if m["collateral"]["addr"] not in kept_as]
+    ares = rpc.mq([(m["collateral"]["addr"], "asset()", None)
+                   for m in ask]) if ask else []
+    got = {m["controller"]: _addr(r) for m, r in zip(ask, ares)}
     unders = {}
-    for m, r in zip(miss, ares):
-        u = _addr(r)
+    for m in miss:
+        u = kept_as.get(m["collateral"]["addr"]) or got.get(m["controller"])
         if u and int(u, 16):
             unders[m["controller"]] = u
-    load_tokens(rpc, list(unders.values()), toks)
+            if sc is not None:
+                kept_as[m["collateral"]["addr"]] = u
+    load_tokens(rpc, list(unders.values()), toks,
+                None if sc is None else sc.setdefault("tok", {}))
     for m in miss:
         u = unders.get(m["controller"])
         if not u:
@@ -587,7 +633,8 @@ CS_STATE_FNS = ("A()", "gamma()", "D()", "mid_fee()", "out_fee()", "fee_gamma()"
 
 
 def attach_venue_state(rpc: Rpc, ms: list[dict], toks: dict,
-                       usd: dict[str, float] | None = None) -> None:
+                       usd: dict[str, float] | None = None,
+                       sc: dict | None = None, strict: bool = False) -> None:
     """Read each venue pool's live state. Stored under venue["state"]; None when
     a pool does not expose what its family needs, and the caller then falls back
     to the balanced approximation."""
@@ -611,13 +658,23 @@ def attach_venue_state(rpc: Rpc, ms: list[dict], toks: dict,
     # Stableswap-NG pools are not always pairs (the registry gives no coin
     # count), so probe up to MAXC slots and keep the ones that resolve; the
     # cryptoswap families have a fixed count from their registry id.
+    # A pool's coins are fixed: once its slots are known (STATIC "coins",
+    # None = a slot that holds no coin) they are not asked again and
+    # balances(i) is asked of the slots that hold one only.
     MAXC = 4
+    kept_c = {} if sc is None else sc.setdefault("coins", {})
     calls = []
     for v in vs:
         n = MAXC if v["pool_type"].startswith("stableswap") else int(v.get("n_coins") or 2)
         v["_probe_n"] = n
-        calls += [(v["pool"], "coins(uint256)", i) for i in range(n)]
-        calls += [(v["pool"], "balances(uint256)", i) for i in range(n)]
+        known = kept_c.get(v["pool"])
+        v["_slots"] = known if known is not None and len(known) == n else None
+        if v["_slots"]:
+            calls += [(v["pool"], "balances(uint256)", i)
+                      for i in range(n) if known[i]]
+        else:
+            calls += [(v["pool"], "coins(uint256)", i) for i in range(n)]
+            calls += [(v["pool"], "balances(uint256)", i) for i in range(n)]
         if v["pool_type"].startswith("stableswap"):
             calls += [(v["pool"], f, None) for f in SS_STATE_FNS]
         else:
@@ -625,16 +682,36 @@ def attach_venue_state(rpc: Rpc, ms: list[dict], toks: dict,
             # twocrypto exposes price_scale(), tricrypto price_scale(i)
             calls += [(v["pool"], "price_scale()", None)]
             calls += [(v["pool"], "price_scale(uint256)", i) for i in range(n - 1)]
-    res = rpc.mq(calls)
+    # `whole`: every call below was answered or reverted on its own, none
+    # was lost with a dropped chunk, so "no coin in this slot" can be kept
+    whole = False
+    if strict:
+        try:
+            from mq_strict import mq_strict
+            res = mq_strict(rpc, calls)
+            whole = True
+        except Exception:
+            res = rpc.mq(calls)
+    else:
+        res = rpc.mq(calls)
     p = 0
     new_tokens = []
     for v in vs:
         n = v.pop("_probe_n")
-        coins = [_addr(res[p + i]) for i in range(n)]; p += n
-        bal = [_num(res[p + i]) for i in range(n)]; p += n
-        live = [k for k in range(n) if coins[k] and int(coins[k], 16)]
-        coins = [coins[k] for k in live]
-        bal = [bal[k] for k in live]
+        slots = v.pop("_slots")
+        if slots:
+            live = [k for k in range(n) if slots[k]]
+            coins = [slots[k] for k in live]
+            bal = [_num(res[p + i]) for i in range(len(live))]; p += len(live)
+        else:
+            coins = [_addr(res[p + i]) for i in range(n)]; p += n
+            bal = [_num(res[p + i]) for i in range(n)]; p += n
+            live = [k for k in range(n) if coins[k] and int(coins[k], 16)]
+            if sc is not None and live and (whole or len(live) == n):
+                kept_c[v["pool"]] = [coins[k] if k in live else None
+                                     for k in range(n)]
+            coins = [coins[k] for k in live]
+            bal = [bal[k] for k in live]
         st: dict | None = None
         # EVERY wei-scale field is stored as a STRING. This state travels to the
         # engine via the browser, and JavaScript has no integers: JSON.parse
@@ -676,7 +753,8 @@ def attach_venue_state(rpc: Rpc, ms: list[dict], toks: dict,
             continue
         new_tokens += coins_l
         v["state"] = st
-    load_tokens(rpc, new_tokens, toks)
+    load_tokens(rpc, new_tokens, toks,
+                None if sc is None else sc.setdefault("tok", {}))
     usd = usd or {}
     for v in vs:
         st = v.get("state")
@@ -723,6 +801,7 @@ def main() -> None:
     usd_by_chain: dict[str, dict] = {}
     rpc_by_chain: dict[str, Rpc] = {}
     api_vaults = fetch_api_vaults()
+    static = static_load()
     # (group, chain, factory-or-None, kind) — API sources carry their raw rows.
     sources: list[tuple] = list(FACTORIES)
     for chain in API_LLV1_CHAINS:
@@ -734,6 +813,7 @@ def main() -> None:
         group, chain, factory, kind = src[0], src[1], src[2], src[3]
         rpc = rpc_by_chain.setdefault(chain, Rpc(chain))
         toks = tok_cache_by_chain.setdefault(chain, {})
+        sc = static.setdefault(chain, {})
         if chain not in pools_by_chain:
             pools_by_chain[chain] = fetch_pools(chain)
             usd_by_chain[chain] = usd_prices(pools_by_chain[chain])
@@ -753,14 +833,31 @@ def main() -> None:
                 continue
             print(f"{group} {chain} {factory}: {n} markets")
             if kind == "v1":
-                rows = rpc.mq([(factory, "controllers(uint256)", i) for i in range(n)])
-                ctrls = [(i, _addr(r)) for i, r in enumerate(rows)]
-                ctrls = [(i, c) for i, c in ctrls if c and int(c, 16)]
-                trip = rpc.mq([(c, f, None) for _, c in ctrls
+                # the factory's list only grows and a controller's amm and
+                # tokens are fixed: each is asked once (STATIC "ctrl_at",
+                # "ctrl"), a run asks the indices and controllers it lacks
+                at = sc.setdefault("ctrl_at", {}).setdefault(factory, {})
+                ask = [i for i in range(n) if str(i) not in at]
+                rows = rpc.mq([(factory, "controllers(uint256)", i)
+                               for i in ask]) if ask else []
+                for i, r in zip(ask, rows):
+                    c = _addr(r)
+                    if c and int(c, 16):
+                        at[str(i)] = c
+                ctrls = [(i, at[str(i)]) for i in range(n) if str(i) in at]
+                of = sc.setdefault("ctrl", {})
+                need = [c for _, c in ctrls if c not in of]
+                trip = rpc.mq([(c, f, None) for c in need
                                for f in ("amm()", "collateral_token()",
-                                         "borrowed_token()")])
-                raw = [(i, c, _addr(trip[3 * k]), _addr(trip[3 * k + 1]),
-                        _addr(trip[3 * k + 2])) for k, (i, c) in enumerate(ctrls)]
+                                         "borrowed_token()")]) if need else []
+                part = {}
+                for k, c in enumerate(need):
+                    t3 = [_addr(trip[3 * k + j]) for j in range(3)]
+                    if all(x and int(x, 16) for x in t3):
+                        of[c] = t3
+                    else:
+                        part[c] = t3
+                raw = [(i, c, *(of.get(c) or part[c])) for i, c in ctrls]
             else:
                 rows = rpc.mq([(factory, "markets(uint256)", i) for i in range(n)])
                 raw = []
@@ -769,11 +866,13 @@ def main() -> None:
                         continue
                     w = ["0x" + r[2:][k * 64:(k + 1) * 64][24:] for k in range(7)]
                     raw.append((i, w[1], w[2], w[3], w[4]))
-        pairs = read_markets_bulk(rpc, chain, raw, toks, usd_by_chain[chain])
+        pairs = read_markets_bulk(rpc, chain, raw, toks, usd_by_chain[chain],
+                                  sc)
         ctrl_by_i = {r[0]: r[1] for r in raw}
         live = [m for _, m in pairs if m]
-        attach_venues_bulk(rpc, pools_by_chain[chain], chain, live, toks)
-        attach_venue_state(rpc, live, toks, usd_by_chain[chain])
+        attach_venues_bulk(rpc, pools_by_chain[chain], chain, live, toks, sc)
+        attach_venue_state(rpc, live, toks, usd_by_chain[chain], sc,
+                           strict=(chain == "ethereum"))
         for i, m in pairs:
             if m is None:
                 print(f"   {i}: {ctrl_by_i.get(i)} unreadable, skipped")
@@ -801,6 +900,7 @@ def main() -> None:
         "groups": groups,
     }, indent=1))
     os.replace(tmp, OUT)  # atomic: the UI's /markets never sees a partial file
+    static_save(static)
     print(f"wrote {OUT}  (LLV1 {len(groups['LLV1'])}, LLV2 {len(groups['LLV2'])})")
 
 

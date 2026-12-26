@@ -8,8 +8,9 @@ Bad Debt tab:
                       underwater positions listed. Marking follows the AMM
                       oracle, same convention as the bad-debt-over-time chart.
 
-Pure multicalls (loans(i) + user_state per market) — no log scans — so the
-whole run fits the UI's hourly refresh cycle.
+Pure multicalls — no log scans — so the whole run fits the UI's hourly
+refresh cycle: per chain one for every market's n_loans, one for every
+loans(i), one for every user_state.
 
     python3 fetch_cleanup.py
 """
@@ -24,7 +25,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "pylib"))
-from fetch_markets import Rpc, _addr  # noqa: E402
+from fetch_markets import Rpc, _addr, _num  # noqa: E402
+from mq_strict import mq_strict  # noqa: E402
 
 MARKETS = HERE / "data" / "markets.json"
 OUT_BAD = HERE / "data" / "baddebt.json"
@@ -40,20 +42,37 @@ def max_ltv(A, ld, N=4):
     return max(0.0, (1 - ld / 100) * G * (1 - 1 / (2 * A)) * (1 - 1e-4))
 
 
-def scan_positions(rpc: Rpc, m: dict) -> list[dict]:
-    """Every open position of one market: loans(i) then user_state, two
-    chunked multicalls. Backing = y at the oracle USD price + x in borrowed
-    USD; underwater = debt above backing."""
-    ctrl = m["controller"].lower()
-    n = rpc.num(ctrl, "n_loans()") or 0
-    if not n:
-        return []
-    rows = rpc.mq([(ctrl, "loans(uint256)", i) for i in range(n)])
-    users = [(_addr(r) or "").lower() for r in rows if r]
-    users = [u for u in users if int(u or "0x0", 16)]
-    if not users:
-        return []
-    st = rpc.mq([(ctrl, "user_state(address)", int(u, 16)) for u in users])
+def scan_chain(rpc: Rpc, chain: str, ms: list[dict]) -> dict[str, tuple]:
+    """controller -> (users, user_state answers) for every market of one
+    chain: n_loans, then loans(i), then user_state, each asked for all the
+    markets together (a market at a time cost one request per market and
+    step). On ethereum a multicall the RPC dropped fails the run, so the
+    stored file is kept; before, it read as "no loans" and emptied it."""
+    mq = (lambda calls: mq_strict(rpc, calls)) if chain == "ethereum" \
+        else rpc.mq
+    ctrls = [m["controller"].lower() for m in ms]
+    ns = [_num(r) or 0 for r in mq([(c, "n_loans()", None) for c in ctrls])]
+    lq = [(c, i) for c, n in zip(ctrls, ns) for i in range(n)]
+    rows = mq([(c, "loans(uint256)", i) for c, i in lq]) if lq else []
+    users: dict[str, list] = {c: [] for c in ctrls}
+    for (c, _), r in zip(lq, rows):
+        u = (_addr(r) or "").lower() if r else ""
+        if int(u or "0x0", 16):
+            users[c].append(u)
+    uq = [(c, u) for c in ctrls for u in users[c]]
+    st = mq([(c, "user_state(address)", int(u, 16)) for c, u in uq]) \
+        if uq else []
+    out, i = {}, 0
+    for c in ctrls:
+        out[c] = (users[c], st[i:i + len(users[c])])
+        i += len(users[c])
+    return out
+
+
+def scan_positions(m: dict, users: list, st: list) -> list[dict]:
+    """Every open position of one market from its users and their
+    user_state. Backing = y at the oracle USD price + x in borrowed USD;
+    underwater = debt above backing."""
     cd = m["collateral"]["decimals"]
     bd = m["borrowed"]["decimals"]
     px = m.get("collateral_usd_price") or 0
@@ -103,14 +122,21 @@ def main() -> None:
     bad: dict[str, dict] = {}
     t_start = time.time()
 
+    held = [m for grp in ("LLV1", "LLV2") for m in M["groups"][grp]
+            if (m.get("collateral_tokens") or 0) > 0
+            or (m.get("total_debt") or 0) > 0]
+    scans: dict[str, dict] = {}
+    for ch in dict.fromkeys(m["chain"] for m in held):
+        rpc = rpcs.setdefault(ch, Rpc(ch))
+        scans[ch] = scan_chain(rpc, ch, [m for m in held if m["chain"] == ch])
     for grp in ("LLV1", "LLV2"):
         for m in M["groups"][grp]:
             ltv = max_ltv(m["llamma_A"], m["loan_discount_pct"])
             holds = (m.get("collateral_tokens") or 0) > 0 or (m.get("total_debt") or 0) > 0
             if not holds:
                 continue                     # empty market, nothing to scan
-            rpc = rpcs.setdefault(m["chain"], Rpc(m["chain"]))
-            positions = scan_positions(rpc, m)
+            positions = scan_positions(
+                m, *scans[m["chain"]][m["controller"].lower()])
             key = f"{m['chain']}:{m['controller'].lower()}"
             uw = [p for p in positions if p["underwater"]
                   and p["shortfall_usd"] >= BAD_MIN_USD]
